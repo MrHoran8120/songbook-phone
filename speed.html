@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Whisper speed test</title>
+<link rel="icon" href="icon-192.png">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; padding: 20px 16px; max-width: 480px; background: #fbfaf7; color: #1d1d1f; }
+h1 { font-size: 22px; margin: 0 0 8px; }
+button { font: inherit; padding: 12px; width: 100%; margin: 8px 0; border-radius: 8px; border: 1px solid #b4441c; background: #b4441c; color: #fff; }
+button.quiet { background: none; color: inherit; border-color: #999; }
+button:disabled { opacity: .45; }
+#big { font-size: 40px; font-weight: 700; line-height: 1.2; margin-top: 12px; }
+progress { width: 100%; }
+small, #info { color: #6b6b72; } #info { font-size: 13px; white-space: pre-line; }
+@media (prefers-color-scheme: dark) { body { background: #17171a; color: #eee; } small, #info { color: #aaa; } }
+</style>
+</head>
+<body>
+<h1>Whisper speed test</h1>
+<p>Checks how fast this device can turn 4 seconds of sound into words. The first run downloads about 70 MB, so use Wi-Fi.</p>
+<button id="go">Start the test</button>
+<progress id="bar" max="100" value="0" hidden></progress>
+<div id="msg" role="status"></div>
+<div id="big"></div>
+<div id="verdict"></div>
+<div id="info"></div>
+<button id="copy" class="quiet" hidden>Copy the result</button>
+<button id="sing" class="quiet" hidden>Sing for 4 seconds and see what it hears</button>
+<div id="heard"></div>
+<p><small>Everything happens on this device. No sound is saved or sent anywhere.</small></p>
+<script>
+"use strict";
+const $ = id => document.getElementById(id), say = t => { $("msg").textContent = t; };
+const RATE = 16000, base = new URL("./speech/", location.href);
+const FILES = ["lib/transformers.min.js", "lib/ort-wasm-simd-threaded.asyncify.mjs", "lib/ort-wasm-simd-threaded.asyncify.wasm",
+  "models/whisper-tiny.en/onnx/encoder_model_quantized.onnx", "models/whisper-tiny.en/onnx/decoder_model_merged_quantized.onnx"];
+
+// Using more than one processor core needs special page headers, which sw.js adds.
+async function isolate() {
+  if (crossOriginIsolated || !("serviceWorker" in navigator)) return;
+  try {
+    const reg = await navigator.serviceWorker.register("sw.js");
+    await reg.update().catch(() => {});       // an older stored copy doesn't add the headers
+    const next = reg.installing || reg.waiting;
+    if (next && next.state !== "activated") await new Promise(ok => { next.onstatechange = () => next.state === "activated" && ok(); setTimeout(ok, 15000); });
+    await navigator.serviceWorker.ready;
+    if (!sessionStorage.getItem("again")) { sessionStorage.setItem("again", "1"); location.reload(); return new Promise(() => {}); }
+  } catch (e) {}
+}
+const isolated = isolate();
+
+const code = `
+const fetchAny = self.fetch.bind(self), ORIGIN = "${location.origin}";
+self.fetch = (u, o) => fetchAny(typeof u === "string" && u.startsWith("/") ? ORIGIN + u : u, o);
+let lib, me;
+onmessage = async ({data}) => {
+  try {
+    if (data.type === "load") {
+      lib = await import("${base.href}lib/transformers.min.js");
+      const env = lib.env;
+      env.allowRemoteModels = false; env.allowLocalModels = true; env.useBrowserCache = false;
+      env.localModelPath = "${base.pathname}models/";
+      env.backends.onnx.wasm.wasmPaths = "${base.href}lib/";
+      env.backends.onnx.wasm.numThreads = data.threads;
+      const name = "whisper-tiny.en";
+      me = {processor: await lib.AutoProcessor.from_pretrained(name), tokenizer: await lib.AutoTokenizer.from_pretrained(name),
+            model: await lib.WhisperForConditionalGeneration.from_pretrained(name, {dtype: "q8", device: "wasm"})};
+      me.start = me.tokenizer.convert_tokens_to_ids(["<|startoftranscript|>", "<|notimestamps|>"]);
+      postMessage({ok: true});
+    } else {
+      const t0 = performance.now(), inputs = await me.processor(data.sound);
+      // For timing, always write 12 word pieces (about a sung line), so results compare fairly.
+      const out = await me.model.generate({...inputs, decoder_input_ids: me.start, ...(data.timing ? {min_new_tokens: 12, max_new_tokens: 12} : {max_new_tokens: 40})});
+      const ids = out.tolist()[0].map(Number);
+      postMessage({ok: true, ms: performance.now() - t0, count: ids.length - 2, text: me.tokenizer.decode(ids.slice(2), {skip_special_tokens: true}).trim()});
+    }
+  } catch (e) { postMessage({ok: false, message: String(e && e.message || e)}); }
+};`;
+let worker = null;
+const ask = (m, move) => new Promise((ok, fail) => {
+  worker.onmessage = ({data}) => data.ok ? ok(data) : fail(new Error(data.message));
+  worker.onerror = e => fail(new Error(e.message || "the recogniser stopped"));
+  worker.postMessage(m, move || []);
+});
+async function start(threads) {
+  if (worker) worker.terminate();
+  worker = new Worker(URL.createObjectURL(new Blob([code], {type: "text/javascript"})), {type: "module"});
+  await ask({type: "load", threads});
+}
+// Reads each file once, so the browser has it and the wait can be shown.
+async function download() {
+  let done = 0;
+  $("bar").hidden = false;
+  for (const f of FILES) {
+    const r = await fetch(new URL(f, base));
+    if (!r.ok) throw new Error("couldn\u2019t download " + f);
+    for (const reader = r.body.getReader(); ;) {
+      const x = await reader.read();
+      if (x.done) break;
+      done += x.value.length; $("bar").value = done / 69e6 * 100;
+      say(`Downloading: ${Math.round(done / 1e6)} of about 69 MB`);
+    }
+  }
+  $("bar").hidden = true;
+}
+function madeSound() {         // a wavering, voice-like sound: only the timing matters
+  const a = new Float32Array(RATE * 4);
+  for (let i = 0; i < a.length; i++) {
+    const t = i / RATE, f = 160 + 40 * Math.sin(t * 5);
+    for (let k = 1; k < 9; k++) a[i] += Math.sin(6.283 * f * k * t) * (0.5 + 0.5 * Math.sin(t * 13)) * 0.08 / k;
+  }
+  return a;
+}
+async function timeIt(threads) {
+  say(`Loading Whisper (${threads} core${threads > 1 ? "s" : ""})\u2026`);
+  await start(threads);
+  const times = [];
+  for (let i = 0; i < 6; i++) {
+    say(`Timing with ${threads} core${threads > 1 ? "s" : ""}: ${i + 1} of 6`);
+    const sound = madeSound(), r = await ask({type: "hear", timing: true, sound}, [sound.buffer]);
+    if (i) times.push(r.ms);       // the first one is always slower
+  }
+  times.sort((a, b) => a - b);
+  return {threads, mid: times[2], worst: times[4]};
+}
+let result = "";
+$("go").onclick = async () => {
+  $("go").disabled = true; $("copy").hidden = $("sing").hidden = true; $("big").textContent = $("verdict").textContent = $("info").textContent = "";
+  let awake = null;
+  try {
+    await isolated;
+    try { awake = await navigator.wakeLock.request("screen"); } catch (e) {}
+    await download();
+    const cores = navigator.hardwareConcurrency || 1, tries = crossOriginIsolated ? [...new Set([Math.min(2, cores), Math.min(4, cores)])] : [1];
+    const all = [];
+    for (const n of tries) all.push(await timeIt(n));
+    const best = all.reduce((a, b) => b.mid < a.mid ? b : a);
+    if (all[all.length - 1] !== best) await start(best.threads);
+    const s = best.mid / 1000;
+    $("big").textContent = s.toFixed(1) + " seconds";
+    $("verdict").textContent = s <= 1.5 ? "Fast enough: Intelliscroll should keep up well." : s <= 3 ? "Usable: about like the laptop, a little behind the singing."
+      : "Probably too slow for Whisper. A lighter recogniser would suit this device better.";
+    $("info").textContent = all.map(x => `${x.threads} core${x.threads > 1 ? "s" : ""}: ${(x.mid / 1000).toFixed(2)} s, slowest ${(x.worst / 1000).toFixed(2)} s`).join("\n")
+      + `\nThis device has ${cores} cores${navigator.deviceMemory ? `, ${navigator.deviceMemory} GB memory or more` : ""}`;
+    result = `Whisper speed test: ${s.toFixed(2)} s\n` + $("info").textContent;
+    say("Done."); $("copy").hidden = $("sing").hidden = false; $("go").textContent = "Test again";
+  } catch (e) { $("bar").hidden = true; say("The test couldn\u2019t finish: " + e.message); }
+  if (awake) awake.release().catch(() => {});
+  $("go").disabled = false;
+};
+$("copy").onclick = async () => { try { await navigator.clipboard.writeText(result); $("copy").textContent = "Copied"; } catch (e) { $("copy").textContent = "Couldn\u2019t copy: read out the number instead"; } };
+$("sing").onclick = async () => {
+  $("sing").disabled = $("go").disabled = true;
+  let mic, ctx;
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
+    ctx = new AudioContext({sampleRate: RATE}); await ctx.resume();
+    const tap = `registerProcessor("tap", class extends AudioWorkletProcessor { process(i) { if (i[0] && i[0][0]) this.port.postMessage(i[0][0].slice()); return true; } });`;
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([tap], {type: "text/javascript"})));
+    const node = new AudioWorkletNode(ctx, "tap"), sound = new Float32Array(RATE * 4);
+    let n = 0;
+    $("heard").textContent = "Listening: sing now\u2026";
+    await new Promise((ok, fail) => {
+      setTimeout(() => fail(new Error("no sound came from the microphone")), 9000);
+      node.port.onmessage = ({data}) => { sound.set(data.subarray(0, sound.length - n), n); n = Math.min(sound.length, n + data.length); if (n === sound.length) ok(); };
+      ctx.createMediaStreamSource(mic).connect(node);
+    });
+    node.port.onmessage = null;
+    $("heard").textContent = "Working it out\u2026";
+    const r = await ask({type: "hear", sound}, [sound.buffer]);
+    $("heard").textContent = `Heard: \u201c${r.text || "nothing"}\u201d (${(r.ms / 1000).toFixed(1)} s)`;
+  } catch (e) { $("heard").textContent = e.name === "NotAllowedError" ? "The microphone is blocked. Allow it for this page and try again." : "That didn\u2019t work: " + e.message; }
+  if (mic) mic.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close().catch(() => {});
+  $("sing").disabled = $("go").disabled = false;
+};
+</script>
+</body>
+</html>

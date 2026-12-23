@@ -9,7 +9,15 @@ self.addEventListener("activate", e => e.waitUntil(
 self.addEventListener("fetch", e => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET" || !url.href.startsWith(self.registration.scope)) return;
-  const page = url.origin + url.pathname;
+  const page = url.origin + url.pathname, inside = page.slice(self.registration.scope.length);
+  if (inside === "speed.html" || /^speech\/.*\.m?js$/.test(inside)) {   // lets Whisper use several processor cores
+    return e.respondWith(fetch(page, {cache: "no-cache"}).then(r => {
+      const h = new Headers(r.headers);
+      h.set("Cross-Origin-Opener-Policy", "same-origin"); h.set("Cross-Origin-Embedder-Policy", "require-corp");
+      return new Response(r.body, {status: r.status, headers: h});
+    }));
+  }
+  if (inside.startsWith("speech/")) return;             // large, and only for the speed test
   const fresh = fetch(page, {cache: "no-cache"}).then(async r => {
     if (r.ok) await (await caches.open(NAME)).put(page, r.clone());
     return r;

@@ -80,8 +80,24 @@ label { display: flex; gap: 8px; align-items: center; }
       $("go").disabled = false; $("word").select();
     }
   };
+  // sw.js keeps the page for offline use, and adds the headers that let Whisper
+  // use several processor cores. That takes one reload, the first time.
+  let late = false;
+  async function settle() {
+    if (!("serviceWorker" in navigator)) return;
+    const reg = await navigator.serviceWorker.register("sw.js");
+    if (crossOriginIsolated || sessionStorage.getItem("settled")) return;
+    await reg.update().catch(() => {});
+    const next = reg.installing || reg.waiting;
+    if (next && next.state !== "activated") await new Promise(ok => { next.onstatechange = () => next.state === "activated" && ok(); });
+    if (late) return;                  // the page is already in use
+    sessionStorage.setItem("settled", "1");
+    location.reload();
+    await new Promise(() => {});
+  }
   (async () => {
-    if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+    await Promise.race([settle().catch(() => {}), new Promise(ok => setTimeout(ok, 8000))]);
+    late = true;
     if (new URLSearchParams(location.search).has("forget")) {
       await store("readwrite", s => s.delete("key")).catch(() => {});
       history.replaceState(null, "", location.pathname);

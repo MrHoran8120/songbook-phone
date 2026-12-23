@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Songbook</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0; min-height: 100vh; display: grid; place-items: center; background: #fbfaf7; color: #1d1d1f; }
+form { width: min(340px, 90vw); display: grid; gap: 12px; }
+h1 { font-size: 22px; margin: 0; }
+input[type=password], button { font: inherit; padding: 11px; border-radius: 8px; border: 1px solid #ccc; box-sizing: border-box; width: 100%; }
+button { background: #b4441c; color: #fff; border-color: #b4441c; }
+button:disabled { opacity: .5; }
+label { display: flex; gap: 8px; align-items: center; }
+@media (prefers-color-scheme: dark) { body { background: #17171a; color: #eee; } input[type=password] { background: #222; color: #eee; border-color: #444; } }
+</style>
+</head>
+<body>
+<form id="lock" hidden>
+  <h1>Songbook</h1>
+  <input id="word" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password">
+  <label><input id="keep" type="checkbox" checked> Remember on this device</label>
+  <button id="go">Open</button>
+  <div id="msg" role="status"></div>
+</form>
+<noscript>This page needs JavaScript.</noscript>
+<script>
+// songs.enc is the whole songbook, locked with AES-256-GCM. The key comes from
+// the password (PBKDF2). Only that key is remembered, never the password, and
+// in a form that scripts can use but not read out.
+(() => {
+  "use strict";
+  const $ = id => document.getElementById(id), say = t => { $("msg").textContent = t; };
+  const store = (mode, act) => new Promise((ok, fail) => {
+    const open = indexedDB.open("songbook-lock", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("keys");
+    open.onerror = () => fail(open.error);
+    open.onsuccess = () => {
+      const t = open.result.transaction("keys", mode), r = act(t.objectStore("keys"));
+      t.oncomplete = () => { open.result.close(); ok(r.result); };
+      t.onerror = () => fail(t.error);
+    };
+  });
+  let file, salt, rounds;
+  async function load() {
+    const r = await fetch("songs.enc", {cache: "no-cache"});
+    if (!r.ok) throw new Error("status " + r.status);
+    file = new Uint8Array(await r.arrayBuffer());
+    if (new TextDecoder().decode(file.slice(0, 4)) !== "SBK1") throw new Error("not a songbook");
+    rounds = new DataView(file.buffer).getUint32(4); salt = file.slice(8, 24);
+  }
+  async function keyFrom(word) {
+    const raw = await crypto.subtle.importKey("raw", new TextEncoder().encode(word.normalize("NFC")), "PBKDF2", false, ["deriveKey"]);
+    return crypto.subtle.deriveKey({name: "PBKDF2", hash: "SHA-256", salt, iterations: rounds}, raw, {name: "AES-GCM", length: 256}, false, ["decrypt"]);
+  }
+  async function unlock(key) {      // fails if the key is wrong or the file was changed
+    const plain = await crypto.subtle.decrypt({name: "AES-GCM", iv: file.slice(24, 36), additionalData: file.slice(0, 24)}, key, file.slice(36));
+    return new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+  }
+  function showPage(html) { document.open(); document.write(html); document.close(); }
+  const same = (a, b) => !!a && a.length === b.length && a.every((x, i) => x === b[i]);
+  $("lock").onsubmit = async e => {
+    e.preventDefault();
+    if (!$("word").value) return;
+    $("go").disabled = true; say("Opening\u2026");
+    try {
+      if (!file) await load();
+      const key = await keyFrom($("word").value), html = await unlock(key);
+      if ($("keep").checked) {
+        await store("readwrite", s => s.put({key, salt}, "key")).catch(() => {});
+        if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+      }
+      showPage(html);
+    } catch (err) {
+      say(!file ? "Couldn\u2019t load the songbook. Connect to the internet and try again." : "That password didn\u2019t work.");
+      $("go").disabled = false; $("word").select();
+    }
+  };
+  (async () => {
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+    if (new URLSearchParams(location.search).has("forget")) {
+      await store("readwrite", s => s.delete("key")).catch(() => {});
+      history.replaceState(null, "", location.pathname);
+    }
+    try {
+      await load();
+      const kept = await store("readonly", s => s.get("key")).catch(() => null);
+      if (kept && same(kept.salt, salt)) return showPage(await unlock(kept.key));
+      if (kept) say("The password has changed. Please type the new one.");
+    } catch (e) { if (!file) say("Couldn\u2019t load the songbook. Connect to the internet and try again."); }
+    $("lock").hidden = false; $("word").focus();
+  })();
+})();
+</script>
+</body>
+</html>

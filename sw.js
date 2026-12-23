@@ -1,0 +1,25 @@
+// Keeps a copy of the (locked) songbook on the phone, so it opens with no
+// internet. Online it looks for a newer version first, for up to 4 seconds.
+const NAME = "songbook-phone-1";
+const FILES = ["./", "index.html", "songs.enc", "manifest.json", "icon-192.png", "icon-512.png"];
+self.addEventListener("install", e => e.waitUntil(
+  caches.open(NAME).then(c => c.addAll(FILES.map(f => new Request(f, {cache: "no-cache"})))).then(() => self.skipWaiting())));
+self.addEventListener("activate", e => e.waitUntil(
+  caches.keys().then(all => Promise.all(all.filter(k => k.startsWith("songbook-phone-") && k !== NAME).map(k => caches.delete(k)))).then(() => self.clients.claim())));
+self.addEventListener("fetch", e => {
+  const url = new URL(e.request.url);
+  if (e.request.method !== "GET" || !url.href.startsWith(self.registration.scope)) return;
+  const page = url.origin + url.pathname;
+  const fresh = fetch(page, {cache: "no-cache"}).then(async r => {
+    if (r.ok) await (await caches.open(NAME)).put(page, r.clone());
+    return r;
+  });
+  e.waitUntil(fresh.catch(() => {}));
+  e.respondWith((async () => {
+    const kept = await caches.match(page);
+    if (!kept) return fresh;
+    const late = new Promise(ok => setTimeout(() => ok(kept), 4000));
+    const r = await Promise.race([fresh.catch(() => kept), late]);
+    return r.ok ? r : kept;
+  })());
+});
